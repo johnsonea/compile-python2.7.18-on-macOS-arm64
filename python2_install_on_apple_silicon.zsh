@@ -1,14 +1,20 @@
 #! /bin/zsh
 set -e
 
+# normal install directories
+USRLOCAL=/usr/local
+USRLOCALBIN=$USRLOCAL/bin
+USRLOCALLIB=$USRLOCAL/lib
+
 # location in which python2 will be installed
-PYTHON_PREFIX=/usr/local/python27-arm64
+PYTHON_PREFIX=$USRLOCAL/python27-arm64
 
 # build directory
 TMP=/tmp/python2_build
 
 # options
 FAST=
+INSTALL=1
 while [[ $# -gt 0 ]]; do
     case $1 in
         --prefix=*)
@@ -23,13 +29,18 @@ while [[ $# -gt 0 ]]; do
             FAST=1
             shift
             ;;
+        --noinstall)
+            INSTALL=
+            shift
+            ;;
         -h|--help)
             me=$(basename $0)
-            echo "Usage: $me [-h | --help] [--prefix=PREFIX] [--tmp=TMP] [--fast]"
+            echo "Usage: $me [-h | --help] [--prefix=PREFIX] [--tmp=TMP] [--fast] [--noinstall]"
             echo "       --prefix=PREFIX  python2 install directory (default: $PYTHON_PREFIX)"
             echo "       --tmp=TMP        temporary build directory (default: $TMP)"
             echo "       --fast           skip running slow tests (default: run all tests)"
             echo "                        (slow tests can take ~6hrs; fast about 9mins)"
+            echo "       --noninstall     skip installlation, just compile (default: install)"
             echo "       -h, --help       display this help and exit"
             exit 0
             ;;
@@ -52,20 +63,27 @@ install_zlib () {
     curl -L -o $F $URL
     tar zxf $F
     pushd zlib-*/.
-    ./configure
+    prefix=$USRLOCAL ./configure
     make
     make check
-    echo sudo make install
+    if [[ $INSTALL ]]; then
+        sudo make install
+        # unsure if the next line is needed
+        # sudo /usr/bin/install_name_tool -add_rpath $USRLOCALLIB $USRLOCALBIN/zlib-flate
+        echo 'done installing zlib'
+    else
+        echo "skipping zlib installation given --noinstall switch"
+    fi
     popd
-    echo 'done installing zlib'; echo '--------------------------------'
+    echo '--------------------------------'
 }
 zlib_installed () {
-    [[ $(/bin/ls -1 /usr/local/lib/libz.*(N) | wc | awk '{print $1}') -gt 0 ]]
+    [[ $(/bin/ls -1 $USRLOCALLIB/libz.*(N) | wc | awk '{print $1}') -gt 0 ]]
 }
 zlib_installed || install_zlib
 
 # install obsolete OpenSSL 1.1.1 (where it will not contaminate other builds)
-export OPENSSL111=/usr/local/obsolete/openssl111
+export OPENSSL111=$USRLOCAL/obsolete/openssl111
 install_openssl111 () {
     local URL=https://github.com/openssl/openssl/releases/download/OpenSSL_1_1_1w/openssl-1.1.1w.tar.gz
     local F=$(basename $URL)
@@ -77,13 +95,18 @@ install_openssl111 () {
     ./config --prefix=$OPENSSL111 --openssldir=$OPENSSL111 shared zlib
     make
     make test
-    echo sudo make install
-    for f in libcrypto.1.1.dylib libssl.1.1.dylib; do
-        echo sudo install_name_tool -id $OPENSSL111/lib/$f $OPENSSL111/lib/$f
-    done
-    echo sudo install_name_tool -change $OPENSSL111/libcrypto.1.1.dylib $OPENSSL111/lib/libcrypto.1.1.dylib $OPENSSL111/lib/libssl.1.1.dylib
+    if [[ $INSTALL ]]; then
+        sudo make install
+        for f in libcrypto.1.1.dylib libssl.1.1.dylib; do
+            sudo install_name_tool -id $OPENSSL111/lib/$f $OPENSSL111/lib/$f
+        done
+        sudo install_name_tool -change $OPENSSL111/libcrypto.1.1.dylib $OPENSSL111/lib/libcrypto.1.1.dylib $OPENSSL111/lib/libssl.1.1.dylib
+        echo 'done installing OpenSSL 1.1.1'
+    else
+        echo "skipping OpenSSL 1.1.1 installation given --noinstall switch"
+    fi
     popd
-    echo 'done installing OpenSSL 1.1.1'; echo '--------------------------------'
+    echo '--------------------------------'
 }
 [[ -d $OPENSSL111 ]] || install_openssl111
 
@@ -170,7 +193,7 @@ pushd $VERSION
 if xattr . | grep -q .; then
     NEW_SKIP_TESTS="test_distutils test_shutil"
     SKIP_TESTS="$SKIP_TESTS $NEW_SKIP_TESTS"
-    echo "NOTE: skipping some tests ($NEW_SKIP_TESTS) because the build directory ${PWD} has extended attributes:"
+    echo "NOTE: skipping some tests ($NEW_SKIP_TESTS) because they fail when the build directory ${PWD} has extended attributes:"
     xattr . | sed 's/^/    /'
     unset NEW_SKIP_TESTS
 fi
@@ -792,7 +815,7 @@ patch -p0 <<'ARM64_PATCH'
 ARM64_PATCH
 
 # create the destination
-echo sudo mkdir -p $PYTHON_PREFIX
+sudo mkdir -p $PYTHON_PREFIX
 
 # now make it
 nWorkers=$(sysctl -n hw.ncpu | perl -ple '$_=int(0.8*$_-0.5)')
@@ -800,20 +823,24 @@ echo "configuring $VERSION build ..."
 cmd=(./configure $EXTRA_CONFIG_OPTIONS --enable-optimizations); echo $cmd; $cmd
 echo "compiling $VERSION ..."
 cmd=(make -k -j$nWorkers test "TESTOPTS=$EXTRA_TEST_OPTIONS"); echo $cmd; $cmd
-echo "installing $VERSION ..."
-cmd=(echo sudo make -k -j$nWorkers install); echo $cmd; $cmd
+if [[ $INSTALL ]]; then
+    echo "installing $VERSION ..."
+    cmd=(echo sudo make -k -j$nWorkers install); echo $cmd; $cmd
+else
+    echo "skipping installation given --noinstall switch"
+fi
 
 # upgrade pip2
 echo "finalizing $VERSION ..."
-echo sudo "$PYTHON_PREFIX/bin/python2" -m ensurepip --upgrade
+[[ $INSTALL ]] && sudo "$PYTHON_PREFIX/bin/python2" -m ensurepip --upgrade
 
 # add python2 bin directory to the path
-echo "$PYTHON_PREFIX/bin" | echo sudo /usr/bin/tee /etc/paths.d/python2
+echo "$PYTHON_PREFIX/bin" | sudo /usr/bin/tee /etc/paths.d/python2
 
 # install certificates
 CERTCMD=Mac/BuildScript/resources/install_certificates.command
 SUFFIX=.orig; [[ -f $CERTCMD$SUFFIX ]] && SUFFIX=
 perl -i$SUFFIX -ple 's#/Library/Frameworks/Python.framework/Versions/\@PYVER\@/bin/python\@PYVER\@#'$PYTHON_PREFIX'/bin/python2#' $CERTCMD
-echo sudo $CERTCMD
+[[ $INSTALL ]] & sudo $CERTCMD
 
 echo "done installing $VERSION"
